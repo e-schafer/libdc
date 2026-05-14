@@ -42,14 +42,14 @@ typedef enum dc_status_t {
 } dc_status_t;
 
 typedef enum dc_transport_t {
-	DC_TRANSPORT_NONE      = 0,
-	DC_TRANSPORT_SERIAL    = (1 << 0),
-	DC_TRANSPORT_USB       = (1 << 1),
-	DC_TRANSPORT_USBHID    = (1 << 2),
-	DC_TRANSPORT_IRDA      = (1 << 3),
+	DC_TRANSPORT_NONE = 0,
+	DC_TRANSPORT_SERIAL = (1 << 0),
+	DC_TRANSPORT_USB = (1 << 1),
+	DC_TRANSPORT_USBHID = (1 << 2),
+	DC_TRANSPORT_IRDA = (1 << 3),
 	DC_TRANSPORT_BLUETOOTH = (1 << 4),
-	DC_TRANSPORT_BLE       = (1 << 5),
-	DC_TRANSPORT_USBSTORAGE= (1 << 6),
+	DC_TRANSPORT_BLE = (1 << 5),
+	DC_TRANSPORT_USBSTORAGE = (1 << 6),
 } dc_transport_t;
 
 // Idiotic enums can't be queried
@@ -64,6 +64,7 @@ typedef enum dc_family_t {
 	DC_FAMILY_SUUNTO_VYPER2,
 	DC_FAMILY_SUUNTO_D9,
 	DC_FAMILY_SUUNTO_EONSTEEL,
+	DC_FAMILY_SUUNTO_NAUTIC,
 	/* Reefnet */
 	DC_FAMILY_REEFNET_SENSUS = (2 << 16),
 	DC_FAMILY_REEFNET_SENSUSPRO,
@@ -73,7 +74,7 @@ typedef enum dc_family_t {
 	DC_FAMILY_UWATEC_MEMOMOUSE,
 	DC_FAMILY_UWATEC_SMART,
 	DC_FAMILY_UWATEC_MERIDIAN, /* Deprecated: integrated into the Uwatec Smart family. */
-	DC_FAMILY_UWATEC_G2, /* Deprecated: integrated into the Uwatec Smart family. */
+	DC_FAMILY_UWATEC_G2,	   /* Deprecated: integrated into the Uwatec Smart family. */
 	/* Oceanic */
 	DC_FAMILY_OCEANIC_VTPRO = (4 << 16),
 	DC_FAMILY_OCEANIC_VEO250,
