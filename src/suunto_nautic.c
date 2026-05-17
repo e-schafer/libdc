@@ -673,40 +673,52 @@ nautic_wb_transfer(suunto_nautic_device_t *device,
 		   unsigned char **body_out, size_t *body_len_out)
 {
 	dc_status_t rc = DC_STATUS_SUCCESS;
-	unsigned short sent_req_id = device->req_id;
 
-	rc = nautic_wb_send(device, send_cmd, send_body, send_body_len);
-	if (rc != DC_STATUS_SUCCESS)
-		return rc;
+	/*
+	 * On some BLE stacks (notably Windows), first packets after CCCD setup can
+	 * be dropped. Retry full request/response transaction on timeout.
+	 */
+	for (int send_attempt = 0; send_attempt < 3; send_attempt++) {
+		unsigned short sent_req_id = device->req_id;
 
-	/* Receive, skipping any unsolicited NOTIFY messages */
-	for (int attempts = 0; attempts < 16; attempts++) {
-		unsigned char recv_cmd = 0;
-		unsigned short recv_req_id = 0;
-		unsigned char *body = NULL;
-		size_t body_len = 0;
-
-		rc = nautic_wb_recv(device, &recv_cmd, &recv_req_id, &body, &body_len);
+		rc = nautic_wb_send(device, send_cmd, send_body, send_body_len);
 		if (rc != DC_STATUS_SUCCESS)
 			return rc;
 
-		/* Accept matching response */
-		if (recv_cmd == expected_recv_cmd && recv_req_id == sent_req_id) {
-			if (body_out)
-				*body_out = body;
-			else
-				free(body);
-			if (body_len_out)
-				*body_len_out = body_len;
-			return DC_STATUS_SUCCESS;
+		/* Receive, skipping any unsolicited NOTIFY messages */
+		for (int recv_attempt = 0; recv_attempt < 16; recv_attempt++) {
+			unsigned char recv_cmd = 0;
+			unsigned short recv_req_id = 0;
+			unsigned char *body = NULL;
+			size_t body_len = 0;
+
+			rc = nautic_wb_recv(device, &recv_cmd, &recv_req_id, &body, &body_len);
+			if (rc != DC_STATUS_SUCCESS) {
+				if (rc == DC_STATUS_TIMEOUT)
+					break;
+				return rc;
+			}
+
+			/* Accept matching response */
+			if (recv_cmd == expected_recv_cmd && recv_req_id == sent_req_id) {
+				if (body_out)
+					*body_out = body;
+				else
+					free(body);
+				if (body_len_out)
+					*body_len_out = body_len;
+				return DC_STATUS_SUCCESS;
+			}
+
+			/* Discard unsolicited messages (e.g. HELLO_ACK, NOTIFY) */
+			free(body);
 		}
 
-		/* Discard unsolicited messages (e.g. HELLO_ACK, NOTIFY) */
-		free(body);
+		if (send_attempt < 2)
+			dc_iostream_sleep(device->iostream, 250);
 	}
 
-	ERROR(device->base.context, "WB: no matching response for cmd=0x%02x req_id=%u.",
-	      send_cmd, sent_req_id);
+	ERROR(device->base.context, "WB: no matching response for cmd=0x%02x after retries.", send_cmd);
 	return DC_STATUS_TIMEOUT;
 }
 
@@ -849,18 +861,23 @@ nautic_provider_get(suunto_nautic_device_t *device,
 		}
 
 		if (status == WB_STATUS_PARTIAL) {
-			/*
-			 * For /Logbook/Entries pagination:
-			 * Next page cursor: 01 07 00 <last_start_time_LE32>
-			 * We extract the last entry's start_time from the payload.
+			/* Handle pagination based on resource type.
 			 *
-			 * For /Logbook/byId/*/
-			Data, the status 100 just means more data coming;
-			*no cursor update needed - send same params.**Since we can't know the resource type here, we use a simple heuristic: *if next_params_len is non - zero from a previous partial, keep sending them;
-			*otherwise keep sending the original params unchanged.
-					* /
-				free(resp);
-			/* For most resources, re-send same params on continuation */
+			 * For /Logbook/Entries:
+			 *   - Status 101 means more pages coming
+			 *   - Next page cursor: 01 07 00 <last_start_time_LE32>
+			 *   - Extract last entry's start_time for next request
+			 *
+			 * For /Logbook/byId/<*>/Data:
+			 *   - Status 101 means more data is coming
+			 *   - Resend same params for continuation
+			 *   - No cursor update needed
+			 *
+			 * For most other resources, resend the same params unchanged.
+			 * Since we can't determine the resource type here, we use a
+			 * simple heuristic: if next_params_len is non-zero from a
+			 * previous partial, use them; otherwise resend original params.
+			 */
 			cur_params = params;
 			cur_params_len = params_len;
 			(void)next_params;
@@ -918,7 +935,7 @@ nautic_parse_entries(suunto_nautic_device_t *device,
 
 	/* Skip 18-byte page header */
 	if (buf_len < NAUTIC_ENTRY_HEADER_SIZE) {
-		WARNING(device->base.context, "Entry page too short for header (%zu bytes).", buf_len);
+		WARNING(device->base.context, "Entry page too short for header (%u bytes).", (unsigned)buf_len);
 		return NULL;
 	}
 
@@ -1064,21 +1081,55 @@ static dc_status_t
 nautic_hello(suunto_nautic_device_t *device)
 {
 	dc_status_t rc = DC_STATUS_SUCCESS;
-
-	/* Send HELLO with empty body */
-	rc = nautic_wb_send(device, WB_COMMMSG_HELLO, NULL, 0);
-	if (rc != DC_STATUS_SUCCESS)
-		return rc;
-
-	/* Set a short timeout for HELLO_ACK (200ms) */
-	dc_iostream_set_timeout(device->iostream, 200);
-
 	unsigned char cmd = 0;
 	unsigned short req_id = 0;
 	unsigned char *body = NULL;
 	size_t body_len = 0;
-	rc = nautic_wb_recv(device, &cmd, &req_id, &body, &body_len);
-	free(body);
+	static const unsigned char hello_body[32] = {
+		0x09, 0x09, 0x20, 0x16, 0x45, 0x56, 0x41, 0x10,
+		0x04, 0x41, 0x10, 0x10, 0x00, 0x00, 0x00, 0x04,
+		0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+	/*
+	 * Some BLE stacks deliver the first notify packet late after CCCD setup,
+	 * and some Windows runs appear to drop the first write if it is sent too
+	 * early after enabling notifications. Be more tolerant here.
+	 */
+	dc_iostream_set_timeout(device->iostream, 2000);
+	dc_iostream_sleep(device->iostream, 500);
+
+	rc = DC_STATUS_TIMEOUT;
+	for (int attempt = 0; attempt < 3; attempt++) {
+		/*
+		 * Send HELLO with the full 32-byte payload as observed from
+		 * working app traffic. HELLO uses req_id = 0 and does not consume
+		 * the monotonic request-id sequence.
+		 */
+		unsigned char hello_msg[WB_HEADER_SIZE + sizeof(hello_body)];
+		INFO(device->base.context, "Nautic HELLO attempt %d: body=%u req_id=0", attempt + 1, (unsigned)sizeof(hello_body));
+		hello_msg[0] = WB_MAGIC;
+		hello_msg[1] = WB_COMMMSG_HELLO;
+		array_uint16_le_set(hello_msg + 2, (unsigned short)sizeof(hello_body));
+		array_uint16_le_set(hello_msg + 4, 0);
+		memcpy(hello_msg + WB_HEADER_SIZE, hello_body, sizeof(hello_body));
+		rc = nautic_frame_write(device, hello_msg, sizeof(hello_msg));
+		if (rc != DC_STATUS_SUCCESS)
+			break;
+
+		rc = nautic_wb_recv(device, &cmd, &req_id, &body, &body_len);
+		free(body);
+		body = NULL;
+		body_len = 0;
+
+		if (rc == DC_STATUS_SUCCESS)
+			break;
+
+		if (rc != DC_STATUS_TIMEOUT)
+			break;
+
+		dc_iostream_sleep(device->iostream, 500);
+	}
 
 	/* Restore default timeout */
 	dc_iostream_set_timeout(device->iostream, 10000);
@@ -1301,7 +1352,7 @@ suunto_nautic_device_foreach(dc_device_t *abstract,
 		size_t dive_len = 0;
 		rc = nautic_fetch_dive(device, e->start_time, e->end_time, &dive_data, &dive_len);
 		if (rc != DC_STATUS_SUCCESS) {
-			ERROR(device->base.context, "Failed to fetch dive %u: %d.", e->id, rc);
+			ERROR(device->base.context, "Failed to fetch dive %u: %d.", e->start_time, rc);
 			/* Continue with next dive */
 			rc = DC_STATUS_SUCCESS;
 			continue;
